@@ -1,0 +1,84 @@
+
+apiVersion: apps/v1
+kind: Deployment
+
+metadata:
+  name: secure-backend
+  namespace: default
+
+spec:
+  replicas: 1
+
+  selector:
+    matchLabels:
+      app: secure-backend
+
+  template:
+    metadata:
+      labels:
+        app: secure-backend
+
+    spec:
+      serviceAccountName: backend-sa
+      automountServiceAccountToken: false
+
+      containers:
+        - name: flask
+          image: secure-app-backend:k8s-v4
+          imagePullPolicy: IfNotPresent
+
+          securityContext:
+            runAsUser: 100
+            runAsGroup: 101
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+
+          ports:
+            - containerPort: 5000
+
+          env:
+            - name: DB_HOST
+              value: "database"
+
+            - name: DB_PORT
+              value: "5432"
+
+            - name: DB_NAME
+              value: "secureapp"
+
+            - name: DB_USER
+              value: "appuser"
+
+            - name: DB_PASSWORD_FILE
+              value: "/etc/app-credentials/db_password"
+
+          volumeMounts:
+            - name: db-password
+              mountPath: /etc/app-credentials
+              readOnly: true
+
+            - name: tmp
+              mountPath: /tmp
+
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 5000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+
+      volumes:
+        - name: db-password
+          secret:
+            secretName: db-password
+
+        - name: tmp
+          emptyDir:
+           sizeLimit: 64Mi

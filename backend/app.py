@@ -9,7 +9,12 @@ app = Flask(__name__)
 
 
 def get_db_connection():
-    password = Path("/run/secrets/db_password").read_text().strip()
+    password_file = os.getenv(
+        "DB_PASSWORD_FILE",
+        "/run/secrets/db_password",
+    )
+
+    password = Path(password_file).read_text(encoding="utf-8").strip()
 
     return psycopg2.connect(
         host=os.environ["DB_HOST"],

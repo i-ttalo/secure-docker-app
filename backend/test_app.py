@@ -1,5 +1,9 @@
 
+
+import logging
 from unittest.mock import MagicMock
+
+import psycopg2
 
 from backend import app as app_module
 
@@ -31,12 +35,21 @@ def test_db_connection_reads_secret(monkeypatch):
     monkeypatch.setenv("DB_PORT", "5432")
     monkeypatch.setenv("DB_NAME", "secureapp")
     monkeypatch.setenv("DB_USER", "appuser")
+    monkeypatch.setenv(
+        "DB_PASSWORD_FILE",
+        "/run/secrets/db_password",
+    )
 
-    def fake_read_text(self):
+    def fake_read_text(self, encoding=None):
         assert str(self) == "/run/secrets/db_password"
+        assert encoding == "utf-8"
         return fake_password + "\n"
 
-    monkeypatch.setattr(app_module.Path, "read_text", fake_read_text)
+    monkeypatch.setattr(
+        app_module.Path,
+        "read_text",
+        fake_read_text,
+    )
 
     fake_connection = MagicMock()
 
@@ -50,7 +63,11 @@ def test_db_connection_reads_secret(monkeypatch):
         }
         return fake_connection
 
-    monkeypatch.setattr(app_module.psycopg2, "connect", fake_connect)
+    monkeypatch.setattr(
+        app_module.psycopg2,
+        "connect",
+        fake_connect,
+    )
 
     connection = app_module.get_db_connection()
 
@@ -58,12 +75,10 @@ def test_db_connection_reads_secret(monkeypatch):
 
 
 def test_db_failure_logs_security_event(monkeypatch, caplog):
-    import logging
-
-    import psycopg2
-
     def fake_connection():
-        raise psycopg2.OperationalError("Simulated database failure")
+        raise psycopg2.OperationalError(
+            "Simulated database failure"
+        )
 
     monkeypatch.setattr(
         app_module,
@@ -71,7 +86,10 @@ def test_db_failure_logs_security_event(monkeypatch, caplog):
         fake_connection,
     )
 
-    with caplog.at_level(logging.WARNING, logger=app.logger.name):
+    with caplog.at_level(
+        logging.WARNING,
+        logger=app.logger.name,
+    ):
         response = app.test_client().get("/db-health")
 
     assert response.status_code == 500
@@ -79,5 +97,6 @@ def test_db_failure_logs_security_event(monkeypatch, caplog):
         "database": "error",
         "message": "Database unavailable",
     }
+
     assert "security_event=db_connection_failed" in caplog.text
     assert "Simulated database failure" not in caplog.text

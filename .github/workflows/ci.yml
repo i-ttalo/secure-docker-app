@@ -125,3 +125,45 @@ jobs:
           path: reports/*-sbom.json
           if-no-files-found: error
           retention-days: 30
+
+  kubernetes-security:
+    name: Kubernetes Schema Validation
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Kubernetes manifests with Kubeconform
+        run: |
+          docker run --rm \
+            -v "$PWD:/workspace:ro" \
+            -w /workspace \
+            ghcr.io/yannh/kubeconform:v0.8.0-alpine \
+            -strict \
+            -summary \
+            -kubernetes-version 1.37.0 \
+            k8s/backend-deployment.yaml \
+            k8s/backend-service.yaml \
+            k8s/backend-serviceaccount.yaml \
+            k8s/backend-egress-networkpolicy.yaml \
+            k8s/backend-ingress-networkpolicy.yaml \
+            k8s/frontend-deployment.yaml \
+            k8s/frontend-egress-networkpolicy.yaml \
+            k8s/database-statefulset.yaml \
+            k8s/database-service.yaml \
+            k8s/database-networkpolicy.yaml
+
+      - name: Check Kubernetes security with Checkov
+        run: |
+          test -f k8s/.checkov.baseline
+
+          docker run --rm \
+            -v "$PWD/k8s:/workspace/k8s:ro" \
+            bridgecrew/checkov:3.4.14 \
+            --framework kubernetes \
+            --directory /workspace/k8s \
+            --skip-path '/workspace/k8s/labs/.*' \
+            --skip-path '/workspace/k8s/kind-calico-config.yaml' \
+            --baseline /workspace/k8s/.checkov.baseline \
+            --compact

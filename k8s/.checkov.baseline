@@ -1,0 +1,80 @@
+{
+    "failed_checks": [
+        {
+            "file": "/backend-deployment.yaml",
+            "findings": [
+                {
+                    "resource": "Deployment.default.secure-backend",
+                    "check_ids": [
+                        "CKV_K8S_15",
+                        "CKV_K8S_21",
+                        "CKV_K8S_40",
+                        "CKV_K8S_43"
+                    ]
+                }
+            ]
+        },
+        {
+            "file": "/backend-service.yaml",
+            "findings": [
+                {
+                    "resource": "Service.default.backend",
+                    "check_ids": [
+                        "CKV_K8S_21"
+                    ]
+                }
+            ]
+        },
+        {
+            "file": "/backend-serviceaccount.yaml",
+            "findings": [
+                {
+                    "resource": "ServiceAccount.default.backend-sa",
+                    "check_ids": [
+                        "CKV_K8S_21"
+                    ]
+                }
+            ]
+        },
+        {
+            "file": "/database-service.yaml",
+            "findings": [
+                {
+                    "resource": "Service.default.database",
+                    "check_ids": [
+                        "CKV_K8S_21"
+                    ]
+                }
+            ]
+        },
+        {
+            "file": "/database-statefulset.yaml",
+            "findings": [
+                {
+                    "resource": "StatefulSet.default.postgres",
+                    "check_ids": [
+                        "CKV_K8S_15",
+                        "CKV_K8S_21",
+                        "CKV_K8S_22",
+                        "CKV_K8S_40",
+                        "CKV_K8S_43"
+                    ]
+                }
+            ]
+        },
+        {
+            "file": "/frontend-deployment.yaml",
+            "findings": [
+                {
+                    "resource": "Deployment.default.secure-frontend",
+                    "check_ids": [
+                        "CKV_K8S_15",
+                        "CKV_K8S_21",
+                        "CKV_K8S_40",
+                        "CKV_K8S_43"
+                    ]
+                }
+            ]
+        }
+    ]
+}

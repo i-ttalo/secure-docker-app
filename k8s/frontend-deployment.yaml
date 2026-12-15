@@ -23,7 +23,7 @@ spec:
 
       containers:
         - name: nginx
-          image: secure-app-frontend:k8s-v4
+          image: secure-app-frontend:k8s-v6
           imagePullPolicy: IfNotPresent
 
           ports:

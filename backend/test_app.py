@@ -100,3 +100,39 @@ def test_db_failure_logs_security_event(monkeypatch, caplog):
 
     assert "security_event=db_connection_failed" in caplog.text
     assert "Simulated database failure" not in caplog.text
+
+
+def test_metrics_endpoint(monkeypatch):
+    monkeypatch.delenv("PROMETHEUS_MULTIPROC_DIR", raising=False)
+
+    client = app.test_client()
+
+    client.get("/health")
+    response = client.get("/metrics")
+
+    assert response.status_code == 200
+    assert "text/plain" in response.content_type
+
+    metrics = response.get_data(as_text=True)
+
+    assert "secure_app_http_requests_total" in metrics
+    assert "secure_app_http_request_duration_seconds" in metrics
+
+    assert 'endpoint="/health"' in metrics
+    assert 'status="200"' in metrics
+
+
+def test_metrics_endpoint_does_not_count_itself(monkeypatch):
+    monkeypatch.delenv("PROMETHEUS_MULTIPROC_DIR", raising=False)
+
+    client = app.test_client()
+
+    first_response = client.get("/metrics")
+    second_response = client.get("/metrics")
+
+    assert first_response.status_code == 200
+    assert second_response.status_code == 200
+
+    metrics = second_response.get_data(as_text=True)
+
+    assert 'endpoint="/metrics"' not in metrics

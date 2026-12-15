@@ -31,7 +31,7 @@ spec:
 
       containers:
         - name: flask
-          image: secure-app-backend:k8s-v4
+          image: secure-app-backend:k8s-v5
           imagePullPolicy: IfNotPresent
 
           resources:

@@ -1,0 +1,85 @@
+# Lab 80 — Observabilidade do Secure App
+# Ambiente: kind-secure-app-calico
+
+alertmanager:
+  enabled: false
+
+grafana:
+  enabled: true
+
+  rbac:
+    create: true
+    namespaced: true
+
+  grafana.ini:
+    plugins:
+      preinstall_disabled: true
+
+  startupProbe:
+    httpGet:
+      path: /healthz
+      port: grafana
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 36
+
+  readinessProbe:
+    httpGet:
+      path: /api/health
+      port: grafana
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+
+  sidecar:
+    dashboards:
+      searchNamespace: monitoring
+    datasources:
+      searchNamespace: monitoring
+
+  persistence:
+    enabled: false
+
+  service:
+    type: ClusterIP
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+prometheusOperator:
+  resources:
+    requests:
+      cpu: 50m
+      memory: 100Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+
+prometheus:
+  prometheusSpec:
+    replicas: 1
+    retention: 12h
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+
+kubeControllerManager:
+  enabled: false
+
+kubeScheduler:
+  enabled: false
+
+kubeEtcd:
+  enabled: false
+
+kubeProxy:
+  enabled: false

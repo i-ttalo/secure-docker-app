@@ -10,7 +10,8 @@ COPY nginx.conf /etc/nginx/conf.d/default.conf
 
 # Redireciona o PID para o volume temporário gravável
 RUN sed -i 's@^[[:space:]]*pid[[:space:]].*;@pid /tmp/nginx.pid;@' /etc/nginx/nginx.conf \
-    && grep -q '^pid /tmp/nginx.pid;' /etc/nginx/nginx.conf
+    && grep -q '^pid /tmp/nginx.pid;' /etc/nginx/nginx.conf \
+    && mkdir -p /tmp/nginx
 
-# Prepara os diretórios temporários antes de iniciar o Nginx
+# Recria os diretórios temporários caso /tmp seja montado como tmpfs
 CMD ["sh", "-c", "mkdir -p /tmp/nginx && exec nginx -g 'daemon off;'"]

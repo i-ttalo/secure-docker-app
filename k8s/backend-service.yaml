@@ -1,12 +1,20 @@
+
 apiVersion: v1
 kind: Service
 metadata:
+  labels:
+    app: secure-backend-metrics
   name: backend
+  namespace: default
+
 spec:
   type: ClusterIP
+
   selector:
     app: secure-backend
+
   ports:
-    - port: 5000
-      targetPort: 5000
+    - name: http
       protocol: TCP
+      port: 5000
+      targetPort: 5000

@@ -9,10 +9,14 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
     && python -m pip uninstall -y pip
 
-COPY app.py .
+COPY app.py gunicorn.conf.py entrypoint.sh ./
 
-RUN addgroup -S appgroup && adduser -S appuser -G appgroup
+RUN addgroup -S appgroup \
+    && adduser -S appuser -G appgroup \
+    && chmod 755 /app/entrypoint.sh
+
+ENV PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus
 
 USER appuser
 
-CMD ["gunicorn", "--no-control-socket", "--bind", "0.0.0.0:5000", "--workers", "2", "app:app"]
+CMD ["/app/entrypoint.sh"]

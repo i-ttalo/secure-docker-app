@@ -1,6 +1,6 @@
 # Secure Docker App
 
-A hands-on **DevSecOps and Kubernetes network security lab** built around a three-tier Nginx → Flask → PostgreSQL application. The project demonstrates container hardening, network segmentation, persistent storage, secrets handling, vulnerability scanning, software supply-chain visibility, and security-focused CI.
+A hands-on **DevSecOps, Kubernetes network security and observability lab** built around a three-tier Nginx → Flask → PostgreSQL application. The project demonstrates container hardening, network segmentation, persistent storage, secrets handling, vulnerability scanning, software supply-chain visibility, Kubernetes security gates in CI, and application/cluster monitoring with **Prometheus** and **Grafana** installed through **Helm**.
 
 > **Scope:** This is a learning and portfolio project, not a production-ready deployment. Controls and validation differ between Docker Compose and Kubernetes.
 
@@ -24,7 +24,7 @@ The Compose deployment publishes only Nginx to the host. The backend connects to
                     port-forward :8082
                             |
                      secure-frontend
-                       Nginx :80
+                      Nginx :8080
                             |
                     TCP 5000 (allowed)
                             v
@@ -45,20 +45,47 @@ The Compose deployment publishes only Nginx to the host. The backend connects to
 
 The Kubernetes lab uses a dedicated **kind** cluster with **Calico** as its CNI. `kind-calico-config.yaml` disables kind's default CNI and configures `192.168.0.0/16` as the Pod subnet. Calico must be installed separately before deploying workloads.
 
+### Observability (namespace `monitoring`)
+
+```text
+ namespace: default                          namespace: monitoring
+┌──────────────────────────────┐            ┌─────────────────────────────────────┐
+│ secure-backend (Flask :5000) │            │ kube-prometheus-stack (Helm release │
+│   GET /metrics               │◄── TCP ────│ "monitoring")                       │
+│                              │   5000     │                                     │
+│ Service: backend             │  (allowed  │  Prometheus Operator                │
+│   label app=                 │  by policy)│  Prometheus  ◄── ServiceMonitor     │
+│   secure-backend-metrics     │            │     ▲             secure-backend    │
+│   port "http"                │            │     │                               │
+└──────────────────────────────┘            │  kube-state-metrics, node-exporter, │
+                                            │  kubelet/cAdvisor                   │
+                                            │     │                               │
+                                            │     ▼                               │
+                                            │  Grafana ◄── ConfigMap dashboard    │
+                                            │  (port-forward :3000)  (sidecar)    │
+                                            └─────────────────────────────────────┘
+```
+
+- **Application metrics:** Flask exposes Prometheus metrics at `/metrics`, collected by Prometheus through a `ServiceMonitor`.
+- **Cluster metrics:** CPU, memory, restarts and Pod status come from kubelet/cAdvisor and kube-state-metrics, installed by the chart.
+- **Dashboards:** Grafana loads the *Secure App — Kubernetes Overview* dashboard automatically from a labeled ConfigMap.
+
 ## Security controls
 
 | Area | Implementation |
 |---|---|
-| Container identity | Flask runs as UID 100 / GID 101 in Kubernetes |
-| Container privileges | `runAsNonRoot`, `allowPrivilegeEscalation: false`, all capabilities dropped |
-| Filesystem | Read-only Flask root filesystem with a writable `emptyDir` mounted at `/tmp` (64 MiB limit) |
-| Syscall isolation | `seccompProfile: RuntimeDefault` for the Flask container |
-| Kubernetes API exposure | Dedicated `backend-sa` with automatic ServiceAccount token mounting disabled |
+| Container identity | Flask runs as UID 100 / GID 101 and Nginx as UID/GID 101 in Kubernetes |
+| Container privileges | `runAsNonRoot`, `allowPrivilegeEscalation: false`, all capabilities dropped (backend and frontend) |
+| Filesystem | Read-only root filesystem for Flask and Nginx, each with a writable `emptyDir` at `/tmp` (64 MiB limit) |
+| Syscall isolation | `seccompProfile: RuntimeDefault` for backend and frontend |
+| Kubernetes API exposure | Dedicated `backend-sa`; ServiceAccount token automount disabled on backend and frontend |
 | Database secrets | Kubernetes Secret mounted read-only as a file; no plaintext password committed |
-| Network segmentation | Four Kubernetes NetworkPolicies enforced in the Calico lab |
+| Network segmentation | Four Kubernetes NetworkPolicies enforced in the Calico lab, including a scoped rule for Prometheus scraping |
 | Persistence | PostgreSQL 18 StatefulSet and a 1 GiB PVC |
 | CI security | Pytest, Ruff, Bandit, pip-audit, Docker security checks, Trivy image scans |
+| Kubernetes security gates | Kubeconform schema validation and Checkov scanning against a reviewed baseline |
 | Supply-chain visibility | CycloneDX SBOMs generated for backend and frontend in GitHub Actions |
+| Metrics exposure | `/api/metrics` returns 404 at Nginx in both Compose and Kubernetes; in Kubernetes, Prometheus is the only non-frontend source allowed to reach Flask |
 
 NetworkPolicies are **layer 3/4 traffic controls**, not application authentication or authorization. Label-based permissions do not prove cryptographic workload identity.
 
@@ -67,6 +94,7 @@ NetworkPolicies are **layer 3/4 traffic controls**, not application authenticati
 | Source | Destination | Port | Expected result |
 |---|---|---|---|
 | `secure-frontend` | `secure-backend` | TCP 5000 | Allow |
+| Prometheus Pod (namespace labeled `name=monitoring`) | `secure-backend` | TCP 5000 | Allow |
 | `secure-backend` | `postgres` | TCP 5432 | Allow |
 | `secure-frontend` | `postgres` | TCP 5432 | Deny |
 | Unlabeled/unauthorized test Pod | `secure-backend` | TCP 5000 | Deny |
@@ -79,6 +107,8 @@ Application policies:
 - `k8s/backend-egress-networkpolicy.yaml`
 - `k8s/frontend-egress-networkpolicy.yaml`
 - `k8s/database-networkpolicy.yaml`
+
+The Prometheus rule in `backend-ingress-networkpolicy.yaml` combines a `namespaceSelector` (`name: monitoring`) **and** a `podSelector` (`app.kubernetes.io/name: prometheus`, `app.kubernetes.io/instance: monitoring-kube-prometheus-prometheus`) in the same `from` entry, so both must match. Other Pods in the `monitoring` namespace, such as Grafana, cannot reach Flask directly.
 
 The `k8s/labs/network-lab-*.yaml` files are **separate training exercises**, not part of the application deployment. Do not apply all manifests recursively, as these policies represent independent testing scenarios.
 
@@ -95,6 +125,7 @@ docker compose up -d --build
 docker compose ps
 curl -i http://localhost:8080/api/health
 curl -i http://localhost:8080/api/db-health
+curl -i http://localhost:8080/api/metrics   # expected: HTTP 404 (blocked by Nginx)
 ```
 
 Check `compose.yaml` and `.env.example` for the precise secret-file requirements before starting a fresh environment. Local file-backed Compose secrets are not equivalent to a managed production secret service.
@@ -124,24 +155,26 @@ kubectl --context kind-secure-app-calico get nodes
 
 ### 3. Build and import application images
 
-The Kubernetes Deployments reference locally built image tags, not publicly hosted images.
+The Kubernetes Deployments reference locally built image tags (backend `k8s-v5`, frontend `k8s-v6`), not publicly hosted images.
 
 ```bash
 docker build \
-  -t secure-app-backend:k8s-v4 \
+  -t secure-app-backend:k8s-v5 \
   ./backend
 
 docker build --pull \
   -f frontend/Dockerfile.k8s \
-  -t secure-app-frontend:k8s-v4 \
+  -t secure-app-frontend:k8s-v6 \
   ./frontend
 
-kind load docker-image secure-app-backend:k8s-v4 \
+kind load docker-image secure-app-backend:k8s-v5 \
   --name secure-app-calico
 
-kind load docker-image secure-app-frontend:k8s-v4 \
+kind load docker-image secure-app-frontend:k8s-v6 \
   --name secure-app-calico
 ```
+
+The `k8s-v5` backend image includes `prometheus-client`, the `/metrics` endpoint and the Gunicorn multiprocess setup described in [Application metrics](#application-metrics). The `k8s-v6` frontend image blocks `/api/metrics` at Nginx.
 
 ### 4. Create an independent test database Secret
 
@@ -174,6 +207,8 @@ kubectl --context "$CTX" apply -f k8s/frontend-deployment.yaml
 kubectl --context "$CTX" rollout status deployment/secure-frontend --timeout=180s
 ```
 
+`k8s/backend-service.yaml` carries the label `app: secure-backend-metrics` and a named port `http`; the ServiceMonitor in step 9 depends on both.
+
 ### 6. Apply application NetworkPolicies
 
 ```bash
@@ -199,9 +234,10 @@ Then, in another terminal:
 ```bash
 curl -i http://localhost:8082/api/health
 curl -i http://localhost:8082/api/db-health
+curl -i http://localhost:8082/api/metrics   # expected: HTTP 404 (blocked by Nginx)
 ```
 
-Both endpoints returned **HTTP 200** in the tested lab.
+Both health endpoints returned **HTTP 200** in the tested lab. Metrics are not published through the frontend; Prometheus reads them directly from the `backend` Service (see step 9).
 
 ### 8. Negative connectivity tests
 
@@ -224,54 +260,228 @@ kubectl --context "$CTX" delete pod db-unauthorized --ignore-not-found
 
 A timeout alone can have several causes; interpret negative tests alongside DNS checks, positive-control tests, and the applicable NetworkPolicies.
 
+## Observability with Prometheus, Grafana and Helm
+
+The monitoring stack is the [`kube-prometheus-stack`](https://github.com/prometheus-community/helm-charts/tree/main/charts/kube-prometheus-stack) Helm chart, installed as the release **`monitoring`** in the namespace **`monitoring`**. The release name matters: the ServiceMonitor label `release: monitoring` and the Prometheus Pod label used by the NetworkPolicy both derive from it.
+
+**Additional requirement:** [Helm 3](https://helm.sh/docs/intro/install/).
+
+### Files
+
+| File | Purpose |
+|---|---|
+| `monitoring/values.yaml` | Helm values tuned for a single-node kind lab |
+| `monitoring/backend-servicemonitor.yaml` | Tells Prometheus to scrape the Flask `backend` Service |
+| `monitoring/grafana/dashboard-configmap.yaml` | Dashboard provisioned automatically by the Grafana sidecar |
+| `monitoring/grafana/secure-app-kubernetes-overview-classic.json` | Same dashboard as classic JSON, for manual import |
+| `monitoring/grafana/secure-app-kubernetes-overview.json` | Same dashboard in the Grafana v2 resource format (`dashboard.grafana.app/v2`) |
+
+### Helm values summary
+
+| Setting | Value | Reason |
+|---|---|---|
+| `alertmanager.enabled` | `false` | Alerting is out of scope for this lab |
+| `kubeControllerManager`, `kubeScheduler`, `kubeEtcd`, `kubeProxy` | disabled | These control-plane endpoints are not reachable in a default kind cluster and would show as permanently `down` targets |
+| `prometheus.prometheusSpec.retention` | `12h` | Short retention for a local lab |
+| `prometheus.prometheusSpec.replicas` | `1` | Single-node cluster |
+| `grafana.persistence.enabled` | `false` | Dashboards come from ConfigMaps; no state needs to survive restarts |
+| `grafana.service.type` | `ClusterIP` | Grafana is reached only through `kubectl port-forward` |
+| `grafana.rbac.namespaced` | `true` | Grafana's RBAC is limited to its own namespace |
+| `grafana.sidecar.*.searchNamespace` | `monitoring` | Dashboards and datasources are loaded only from the `monitoring` namespace |
+| `grafana.grafana.ini.plugins.preinstall_disabled` | `true` | Grafana starts without downloading plugins from the internet |
+| `grafana.startupProbe` | up to 36 × 10 s | Gives Grafana enough time to start on a slow local node |
+| `resources` | requests and limits set | Prometheus, Prometheus Operator and Grafana are bounded in CPU and memory |
+
+### 9. Install the monitoring stack
+
+Create the namespace and add the label that `backend-ingress-networkpolicy.yaml` expects. Without the `name=monitoring` label, Prometheus scrapes are blocked and the target appears as `down`.
+
+```bash
+CTX=kind-secure-app-calico
+
+kubectl --context "$CTX" create namespace monitoring
+kubectl --context "$CTX" label namespace monitoring name=monitoring
+
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm repo update
+
+helm upgrade --install monitoring prometheus-community/kube-prometheus-stack \
+  --kube-context "$CTX" \
+  --namespace monitoring \
+  --values monitoring/values.yaml \
+  --wait --timeout 10m
+
+kubectl --context "$CTX" -n monitoring get pods
+```
+
+The chart version is not pinned in this repository. For reproducible installs, add `--version <chart-version>` and record the version used.
+
+### 10. Register the backend scrape target and the dashboard
+
+```bash
+kubectl --context "$CTX" apply -f monitoring/backend-servicemonitor.yaml
+kubectl --context "$CTX" apply -f monitoring/grafana/dashboard-configmap.yaml
+```
+
+- The **ServiceMonitor** (in `monitoring`) selects Services in the `default` namespace labeled `app: secure-backend-metrics` and scrapes port `http` at `/metrics` every **15 s** with a **5 s** timeout.
+- The **dashboard ConfigMap** has the label `grafana_dashboard: "1"`. The Grafana sidecar watches for that label and loads the dashboard without a manual import.
+
+If the backend NetworkPolicy was applied before the Prometheus rule was added, apply it again:
+
+```bash
+kubectl --context "$CTX" apply -f k8s/backend-ingress-networkpolicy.yaml
+```
+
+### 11. Verify Prometheus scraping
+
+```bash
+kubectl --context "$CTX" -n monitoring port-forward \
+  svc/monitoring-kube-prometheus-prometheus 9090:9090
+```
+
+Open <http://localhost:9090/targets> and check that the target `serviceMonitor/monitoring/secure-backend/0` is **UP**. The same check can be done with PromQL:
+
+```promql
+up{namespace="default", service="backend"}
+```
+
+Generate some traffic through the frontend port-forward from step 7 so the HTTP panels have data:
+
+```bash
+for i in $(seq 1 50); do
+  curl -s -o /dev/null http://localhost:8082/api/health
+done
+```
+
+### 12. Open Grafana
+
+```bash
+kubectl --context "$CTX" -n monitoring port-forward svc/monitoring-grafana 3000:80
+```
+
+Get the admin password that the chart generated:
+
+```bash
+kubectl --context "$CTX" -n monitoring get secret monitoring-grafana \
+  -o jsonpath='{.data.admin-password}' | base64 -d; echo
+```
+
+Sign in at <http://localhost:3000> as `admin` and open **Dashboards → Secure App — Kubernetes Overview**. Do not reuse this password elsewhere and do not commit it.
+
+### Application metrics
+
+The Flask backend uses [`prometheus_client`](https://github.com/prometheus/client_python) and publishes two metrics:
+
+| Metric | Type | Labels | Description |
+|---|---|---|---|
+| `secure_app_http_requests_total` | Counter | `method`, `endpoint`, `status` | Total HTTP requests |
+| `secure_app_http_request_duration_seconds` | Histogram | `method`, `endpoint` | Request duration in seconds |
+
+Implementation details:
+
+- **Low-cardinality labels:** `endpoint` is the Flask route rule (such as `/health`), not the raw URL. Requests that match no route are recorded as `unmatched`, so random paths cannot create new time series.
+- **Self-exclusion:** requests to `/metrics` are not counted, so Prometheus scrapes do not inflate the traffic metrics. Both behaviors are covered by `backend/test_app.py`.
+- **Gunicorn multiprocess mode:** Gunicorn runs 2 workers, each with its own memory. `PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus` makes the workers write metrics to shared files, and `/metrics` merges them with `MultiProcessCollector`. `gunicorn.conf.py` calls `mark_process_dead` when a worker exits.
+- **Entrypoint (`backend/entrypoint.sh`):** accepts only `/tmp/prometheus` as the metrics directory, creates it with mode `700`, deletes `*.db` files left by an earlier run, and then starts Gunicorn with `exec`. The directory sits on the `/tmp` `emptyDir`, so this works with the read-only root filesystem.
+
+### Dashboard panels
+
+*Secure App — Kubernetes Overview* (uid `ad2lfdp`) monitors the Pods `secure-backend-*`, `secure-frontend-*` and `postgres-0` in the `default` namespace.
+
+| Panel | Source | What it shows |
+|---|---|---|
+| Running Pods | kube-state-metrics | Count of application Pods in phase `Running` |
+| Ready Pods | kube-state-metrics | Count of application Pods with `Ready=true` |
+| Container Restarts | kube-state-metrics | Restart counters per container |
+| CPU Usage | cAdvisor | `rate(container_cpu_usage_seconds_total[5m])` per Pod |
+| Memory Usage | cAdvisor | Working set memory per Pod, in MiB |
+| Memory Limit Utilization (%) | cAdvisor + kube-state-metrics | Working set as a percentage of the container memory limit |
+| HTTP Requests/sec | Flask `/metrics` | Request rate on the `backend` Service |
+| HTTP 5xx Errors/sec | Flask `/metrics` | Rate of responses with status `5..` |
+| HTTP Latency P95 | Flask `/metrics` | `histogram_quantile(0.95, …)` over the request duration histogram |
+
+### Remove the monitoring stack
+
+```bash
+kubectl --context "$CTX" delete -f monitoring/grafana/dashboard-configmap.yaml
+kubectl --context "$CTX" delete -f monitoring/backend-servicemonitor.yaml
+helm uninstall monitoring --kube-context "$CTX" --namespace monitoring
+kubectl --context "$CTX" delete namespace monitoring
+```
+
+`helm uninstall` does not remove the Prometheus Operator CRDs (`monitoring.coreos.com`). Delete them separately only if no other workload in the cluster uses them.
+
 ## CI/CD
 
-The existing `.github/workflows/ci.yml` runs on pushes and pull requests and contains:
+`.github/workflows/ci.yml` runs on pushes and pull requests and has three jobs.
 
-1. Python tests (`pytest`) and lint (`ruff`).
-2. Static security analysis (`bandit`) and dependency audit (`pip-audit`).
-3. Docker Compose security validation.
+**Tests & Code Security**
+
+1. Python tests (`pytest`), including the `/metrics` tests, and lint (`ruff`).
+2. Docker Compose security validation (`scripts/check_compose_security.py`).
+3. Static security analysis (`bandit`) and dependency audit (`pip-audit`), which also covers `prometheus-client`.
+
+**Docker Build & Security Scan**
+
 4. Backend/frontend Docker builds and container hardening checks.
 5. Nginx configuration validation.
-6. Trivy vulnerability scans of both images, failing on detected HIGH/CRITICAL findings.
+6. Trivy vulnerability scans of both images, failing on HIGH/CRITICAL findings.
 7. CycloneDX SBOM generation and artifact upload.
 
-**Planned:** validate Kubernetes manifests and network security policy requirements in CI. A workflow step's presence does not establish that its latest GitHub Actions run passed.
+**Kubernetes Schema Validation**
+
+8. Kubeconform (`-strict`, Kubernetes 1.37.0) validates the 10 application manifests in `k8s/`.
+9. Checkov 3.4.14 scans `k8s/` (excluding `k8s/labs/` and the kind config) against `k8s/.checkov.baseline`, failing when new findings appear. Open findings and their justification are in [`k8s/SECURITY-EXCEPTIONS.md`](k8s/SECURITY-EXCEPTIONS.md).
+
+The `monitoring/` manifests and Helm values are **not** validated in CI yet. A workflow step's presence does not establish that its latest GitHub Actions run passed.
 
 ## Threat model
 
-See [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for the STRIDE-based threat register, implemented mitigations, test evidence, and residual risks. The current document primarily describes the **Docker Compose** architecture; its Kubernetes trust boundaries should be documented separately.
+See [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for the STRIDE-based threat register, implemented mitigations, test evidence, and residual risks. The current document primarily describes the **Docker Compose** architecture; its Kubernetes and monitoring trust boundaries should be documented separately.
 
 ## Known limitations
 
 - The kind deployment is a **single-node local lab**, not a production availability or disaster recovery design.
-- The Nginx Kubernetes Deployment does not yet include the same hardened `securityContext` documented for Flask.
 - Local secrets and Kubernetes Secrets do not provide a complete production secrets-management system.
 - No service-to-service mutual TLS or verified workload identity is configured in these manifests.
 - Kubernetes policies are label-based and additive; additional policies or compromised authorized workloads may alter effective exposure.
 - The sample deploy uses locally loaded application images rather than a signed and published release pipeline.
-- Kubernetes configuration and security validation are not yet part of the existing CI workflow.
+- Workloads still run in the `default` namespace; see the Checkov exceptions for the planned migration.
+- `/metrics` has no authentication or TLS; access control relies on the backend NetworkPolicy and the Nginx `/api/metrics` block.
+- The monitoring stack has no Alertmanager, no persistent storage for Prometheus or Grafana, a 12-hour retention, and an unpinned chart version.
+- The `monitoring` namespace has no NetworkPolicies of its own.
+- PostgreSQL does not export database metrics; only its container resources are monitored.
 
 ## Roadmap
 
-- [ ] Add automated Kubernetes manifest and NetworkPolicy validation to CI.
-- [ ] Expand threat-model coverage to Kubernetes trust boundaries.
-- [ ] Add tests for network policy regressions.
+- [x] Add automated Kubernetes manifest validation (Kubeconform) and security scanning (Checkov) to CI.
 - [x] Strengthen frontend runtime security settings.
-- [ ] Improve logging, alerting, and operational documentation.
+- [x] Add application and cluster metrics with Prometheus and Grafana.
+- [x] Block `/api/metrics` at the Nginx frontend in Compose and Kubernetes.
+- [ ] Pin the `kube-prometheus-stack` chart version and validate `monitoring/` in CI.
+- [ ] Add alerting rules (for example 5xx rate, P95 latency, restarts) and enable Alertmanager.
+- [ ] Add a PostgreSQL exporter.
+- [ ] Expand threat-model coverage to Kubernetes and monitoring trust boundaries.
+- [ ] Add tests for network policy regressions.
+- [ ] Migrate workloads to a dedicated namespace.
 - [ ] Evaluate TLS, secret management, signing, and image provenance for a production-oriented deployment.
 
 ## Project layout
 
 ```text
-backend/                 Flask app, Dockerfile, tests
-frontend/                Nginx, static frontend, config
-k8s/                     Kubernetes workloads, Services, NetworkPolicies, kind config
-k8s/labs/                Isolated NetworkPolicy training exercises
-scripts/                 Local container and Compose security checks
-docs/THREAT_MODEL.md      STRIDE threat register
-.github/workflows/ci.yml GitHub Actions security pipeline
-compose.yaml             Docker Compose deployment
+backend/                     Flask app, Dockerfile, tests, Gunicorn config, entrypoint
+frontend/                    Nginx, static frontend, Compose and Kubernetes configs
+k8s/                         Kubernetes workloads, Services, NetworkPolicies, kind config
+k8s/labs/                    Isolated NetworkPolicy training exercises
+k8s/.checkov.baseline        Reviewed Checkov findings baseline
+k8s/SECURITY-EXCEPTIONS.md   Justification for open Checkov findings
+monitoring/values.yaml       kube-prometheus-stack Helm values
+monitoring/*servicemonitor   Prometheus scrape configuration for the backend
+monitoring/grafana/          Grafana dashboard (ConfigMap and JSON exports)
+scripts/                     Local container and Compose security checks
+docs/THREAT_MODEL.md         STRIDE threat register
+.github/workflows/ci.yml     GitHub Actions security pipeline
+compose.yaml                 Docker Compose deployment
 ```
 
-**Security note:** Never commit `.env`, local password files, kubeconfig credentials, or exported Secret values.
+**Security note:** Never commit `.env`, local password files, kubeconfig credentials, the Grafana admin password, or exported Secret values.

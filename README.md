@@ -85,6 +85,7 @@ The Kubernetes lab uses a dedicated **kind** cluster with **Calico** as its CNI.
 | CI security | Pytest, Ruff, Bandit, pip-audit, Docker security checks, Trivy image scans |
 | Kubernetes security gates | Kubeconform schema validation and Checkov scanning against a reviewed baseline |
 | Supply-chain visibility | CycloneDX SBOMs generated for the backend and both frontend images in GitHub Actions |
+| Supply-chain visibility | CycloneDX SBOMs generated for backend and frontend in GitHub Actions |
 | Metrics exposure | `/api/metrics` returns 404 at Nginx in both Compose and Kubernetes; in Kubernetes, Prometheus is the only non-frontend source allowed to reach Flask |
 
 NetworkPolicies are **layer 3/4 traffic controls**, not application authentication or authorization. Label-based permissions do not prove cryptographic workload identity.

@@ -84,6 +84,7 @@ The Kubernetes lab uses a dedicated **kind** cluster with **Calico** as its CNI.
 | Persistence | PostgreSQL 18 StatefulSet and a 1 GiB PVC |
 | CI security | Pytest, Ruff, Bandit, pip-audit, Docker security checks, Trivy image scans |
 | Kubernetes security gates | Kubeconform schema validation and Checkov scanning against a reviewed baseline |
+| Supply-chain visibility | CycloneDX SBOMs generated for the backend and both frontend images in GitHub Actions |
 | Supply-chain visibility | CycloneDX SBOMs generated for backend and frontend in GitHub Actions |
 | Metrics exposure | `/api/metrics` returns 404 at Nginx in both Compose and Kubernetes; in Kubernetes, Prometheus is the only non-frontend source allowed to reach Flask |
 
@@ -116,11 +117,21 @@ The `k8s/labs/network-lab-*.yaml` files are **separate training exercises**, not
 
 **Requirements:** Docker and Docker Compose.
 
+Compose needs no `.env` file. The database password is a [Compose secret](https://docs.docker.com/compose/how-tos/use-secrets/) read from `secrets/db_password.txt`, which PostgreSQL receives as `POSTGRES_PASSWORD_FILE` and Flask reads from `/run/secrets/db_password`. Create it once, before the first start:
+
 ```bash
-cp .env.example .env
-# Configure the required local environment values.
-# Follow the local secrets setup used by compose.yaml;
-# never commit .env or the secrets/ directory.
+mkdir -p secrets
+chmod 700 secrets
+openssl rand -hex 32 | tr -d '\n' > secrets/db_password.txt
+chmod 644 secrets/db_password.txt
+```
+
+- **Directory `700`:** other users on the host cannot list or read the secret.
+- **File `644`:** Compose bind-mounts the file with its host permissions, and Flask runs as a non-root UID that is not the file owner. Modes `600` or `640` make `/api/db-health` fail with a permission error.
+- `secrets/` is listed in `.gitignore`; never commit it.
+- PostgreSQL uses the password only when it initializes an empty volume. To change it later, update the role password in the database or recreate the `postgres-data` volume (this deletes the data).
+
+```bash
 docker compose up -d --build
 docker compose ps
 curl -i http://localhost:8080/api/health
@@ -128,7 +139,7 @@ curl -i http://localhost:8080/api/db-health
 curl -i http://localhost:8080/api/metrics   # expected: HTTP 404 (blocked by Nginx)
 ```
 
-Check `compose.yaml` and `.env.example` for the precise secret-file requirements before starting a fresh environment. Local file-backed Compose secrets are not equivalent to a managed production secret service.
+Local file-backed Compose secrets are not equivalent to a managed production secret service.
 
 ## Deploy to Kubernetes (kind + Calico)
 
@@ -306,6 +317,7 @@ helm repo add prometheus-community https://prometheus-community.github.io/helm-c
 helm repo update
 
 helm upgrade --install monitoring prometheus-community/kube-prometheus-stack \
+  --version 94.6.0 \
   --kube-context "$CTX" \
   --namespace monitoring \
   --values monitoring/values.yaml \
@@ -314,7 +326,7 @@ helm upgrade --install monitoring prometheus-community/kube-prometheus-stack \
 kubectl --context "$CTX" -n monitoring get pods
 ```
 
-The chart version is not pinned in this repository. For reproducible installs, add `--version <chart-version>` and record the version used.
+The chart is pinned to **94.6.0** (app version v0.95.2), the version tested in this lab. CI lints `monitoring/values.yaml` against the same version (`CHART_VERSION` in `.github/workflows/ci.yml`). To upgrade the chart, change both places together and check the chart's upgrade notes for CRD changes first.
 
 ### 10. Register the backend scrape target and the dashboard
 
@@ -413,7 +425,7 @@ kubectl --context "$CTX" delete namespace monitoring
 
 ## CI/CD
 
-`.github/workflows/ci.yml` runs on pushes and pull requests and has three jobs.
+`.github/workflows/ci.yml` runs on pushes and pull requests and has four jobs.
 
 **Tests & Code Security**
 
@@ -423,17 +435,24 @@ kubectl --context "$CTX" delete namespace monitoring
 
 **Docker Build & Security Scan**
 
-4. Backend/frontend Docker builds and container hardening checks.
-5. Nginx configuration validation.
-6. Trivy vulnerability scans of both images, failing on HIGH/CRITICAL findings.
-7. CycloneDX SBOM generation and artifact upload.
+4. Builds the three images: backend, Compose frontend (`frontend/Dockerfile`) and Kubernetes frontend (`frontend/Dockerfile.k8s`).
+5. Hardening checks: the backend and the Kubernetes frontend run read-only, as non-root, with all capabilities dropped. The Kubernetes frontend runs with the same restrictions as `frontend-deployment.yaml` (UID 101, `no-new-privileges`) and must serve `/` with HTTP 200 and return 404 for `/api/metrics`.
+6. Nginx configuration validation (`nginx -t`) for both frontend images.
+7. Trivy vulnerability scans of all three images, failing on HIGH/CRITICAL findings.
+8. CycloneDX SBOM generation for all three images and artifact upload.
 
 **Kubernetes Schema Validation**
 
-8. Kubeconform (`-strict`, Kubernetes 1.37.0) validates the 10 application manifests in `k8s/`.
-9. Checkov 3.4.14 scans `k8s/` (excluding `k8s/labs/` and the kind config) against `k8s/.checkov.baseline`, failing when new findings appear. Open findings and their justification are in [`k8s/SECURITY-EXCEPTIONS.md`](k8s/SECURITY-EXCEPTIONS.md).
+9. Kubeconform (`-strict`, Kubernetes 1.37.0) validates the 10 application manifests in `k8s/`.
+10. Checkov 3.4.14 scans `k8s/` (excluding `k8s/labs/` and the kind config) against `k8s/.checkov.baseline`, failing when new findings appear. Open findings and their justification are in [`k8s/SECURITY-EXCEPTIONS.md`](k8s/SECURITY-EXCEPTIONS.md).
 
-The `monitoring/` manifests and Helm values are **not** validated in CI yet. A workflow step's presence does not establish that its latest GitHub Actions run passed.
+**Observability Validation**
+
+11. `scripts/check_monitoring.py` checks that the dashboard JSON files parse, that the JSON embedded in the ConfigMap matches the classic export, and that the ServiceMonitor's labels, namespace and port match `k8s/backend-service.yaml`.
+12. `helm lint` checks `monitoring/values.yaml` against the pinned `kube-prometheus-stack` chart (94.6.0), and `helm template` renders it.
+13. Kubeconform (`-strict`) validates the ServiceMonitor, the dashboard ConfigMap and the rendered chart. CRD kinds such as `ServiceMonitor` and `Prometheus` use JSON schemas from the [Datree CRDs-catalog](https://github.com/datreeio/CRDs-catalog).
+
+A workflow step's presence does not establish that its latest GitHub Actions run passed.
 
 ## Threat model
 
@@ -448,7 +467,7 @@ See [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for the STRIDE-based threat r
 - The sample deploy uses locally loaded application images rather than a signed and published release pipeline.
 - Workloads still run in the `default` namespace; see the Checkov exceptions for the planned migration.
 - `/metrics` has no authentication or TLS; access control relies on the backend NetworkPolicy and the Nginx `/api/metrics` block.
-- The monitoring stack has no Alertmanager, no persistent storage for Prometheus or Grafana, a 12-hour retention, and an unpinned chart version.
+- The monitoring stack has no Alertmanager, no persistent storage for Prometheus or Grafana, and a 12-hour retention.
 - The `monitoring` namespace has no NetworkPolicies of its own.
 - PostgreSQL does not export database metrics; only its container resources are monitored.
 
@@ -458,7 +477,8 @@ See [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for the STRIDE-based threat r
 - [x] Strengthen frontend runtime security settings.
 - [x] Add application and cluster metrics with Prometheus and Grafana.
 - [x] Block `/api/metrics` at the Nginx frontend in Compose and Kubernetes.
-- [ ] Pin the `kube-prometheus-stack` chart version and validate `monitoring/` in CI.
+- [x] Pin the `kube-prometheus-stack` chart version and validate `monitoring/` in CI.
+- [x] Build, test and scan the Kubernetes frontend image (`Dockerfile.k8s`) in CI.
 - [ ] Add alerting rules (for example 5xx rate, P95 latency, restarts) and enable Alertmanager.
 - [ ] Add a PostgreSQL exporter.
 - [ ] Expand threat-model coverage to Kubernetes and monitoring trust boundaries.
@@ -478,10 +498,10 @@ k8s/SECURITY-EXCEPTIONS.md   Justification for open Checkov findings
 monitoring/values.yaml       kube-prometheus-stack Helm values
 monitoring/*servicemonitor   Prometheus scrape configuration for the backend
 monitoring/grafana/          Grafana dashboard (ConfigMap and JSON exports)
-scripts/                     Local container and Compose security checks
+scripts/                     Container, Compose and monitoring security checks
 docs/THREAT_MODEL.md         STRIDE threat register
 .github/workflows/ci.yml     GitHub Actions security pipeline
 compose.yaml                 Docker Compose deployment
 ```
 
-**Security note:** Never commit `.env`, local password files, kubeconfig credentials, the Grafana admin password, or exported Secret values.
+**Security note:** Never commit `secrets/`, local password files, kubeconfig credentials, the Grafana admin password, or exported Secret values.
